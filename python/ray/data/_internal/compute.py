@@ -115,6 +115,7 @@ class ActorPoolStrategy(ComputeStrategy):
         initial_size: Optional[int] = None,
         max_tasks_in_flight_per_actor: Optional[int] = None,
         enable_true_multi_threading: bool = False,
+        reuse_key: Optional[str] = None,
     ):
         """Construct ActorPoolStrategy for a Dataset transform.
 
@@ -133,6 +134,10 @@ class ActorPoolStrategy(ComputeStrategy):
             enable_true_multi_threading: If enable_true_multi_threading=False, no more than 1 UDF
                 runs per actor. Otherwise, respects the `max_concurrency` argument. For more details, see
                 the `ActorPoolStrategy` class docstring.
+            reuse_key: If specified, keep the actor pool alive after this
+                Dataset execution completes and reuse it for a later actor
+                transform with the same key. Reusable pools are sequential:
+                only one Dataset execution can use a pool at a time.
         """
         if size is not None:
             if size < 1:
@@ -159,6 +164,8 @@ class ActorPoolStrategy(ComputeStrategy):
                 "max_tasks_in_flight_per_actor must be >= 1, got: ",
                 max_tasks_in_flight_per_actor,
             )
+        if reuse_key is not None and (not isinstance(reuse_key, str) or not reuse_key):
+            raise ValueError("reuse_key must be a non-empty string", reuse_key)
 
         self.min_size = min_size or 1
         self.max_size = max_size or float("inf")
@@ -179,6 +186,7 @@ class ActorPoolStrategy(ComputeStrategy):
         self.num_workers = 0
         self.ready_to_total_workers_ratio = 0.8
         self.enable_true_multi_threading = enable_true_multi_threading
+        self.reuse_key = reuse_key
 
     def __eq__(self, other: Any) -> bool:
         return isinstance(other, ActorPoolStrategy) and (
@@ -188,6 +196,7 @@ class ActorPoolStrategy(ComputeStrategy):
             and self.enable_true_multi_threading == other.enable_true_multi_threading
             and self.max_tasks_in_flight_per_actor
             == other.max_tasks_in_flight_per_actor
+            and self.reuse_key == other.reuse_key
         )
 
     def __repr__(self) -> str:
@@ -195,10 +204,11 @@ class ActorPoolStrategy(ComputeStrategy):
             f"ActorPoolStrategy(min_size={self.min_size}, "
             f"max_size={self.max_size}, "
             f"initial_size={self.initial_size}, "
-            f"max_tasks_in_flight_per_actor={self.max_tasks_in_flight_per_actor})"
+            f"max_tasks_in_flight_per_actor={self.max_tasks_in_flight_per_actor}, "
             f"num_workers={self.num_workers}, "
             f"enable_true_multi_threading={self.enable_true_multi_threading}, "
-            f"ready_to_total_workers_ratio={self.ready_to_total_workers_ratio})"
+            f"ready_to_total_workers_ratio={self.ready_to_total_workers_ratio}, "
+            f"reuse_key={self.reuse_key})"
         )
 
 

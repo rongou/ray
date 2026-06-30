@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 import warnings
@@ -78,9 +79,86 @@ _ACTOR_STATE_RESTARTING = gcs_pb2.ActorTableData.ActorState.RESTARTING
 LogicalActorId = str
 
 
+@dataclass
+class _ReusableActorPoolRecord:
+    pool: "_ActorPool"
+    active: bool
+
+
+_reusable_actor_pools_lock = threading.Lock()
+_reusable_actor_pools: Dict[str, _ReusableActorPoolRecord] = {}
+
+
 def get_map_worker_cls_name(op_name: str) -> str:
     """Return the dynamic class name used for actor pool map workers."""
     return f"MapWorker({op_name})"
+
+
+def _get_or_create_reusable_actor_pool(
+    reuse_key: str,
+    create_actor_fn: Callable[
+        [Dict[str, str], LogicalActorId],
+        Tuple[ActorHandle, ObjectRef[Any], ExecutionResources],
+    ],
+    config: AutoscalingActorConfig,
+    map_worker_cls_name: str,
+) -> "_ActorPool":
+    with _reusable_actor_pools_lock:
+        record = _reusable_actor_pools.get(reuse_key)
+        if record is None:
+            pool = _ActorPool(
+                create_actor_fn=create_actor_fn,
+                config=config,
+                map_worker_cls_name=map_worker_cls_name,
+            )
+            _reusable_actor_pools[reuse_key] = _ReusableActorPoolRecord(
+                pool=pool,
+                active=True,
+            )
+            return pool
+
+        if record.active:
+            raise ValueError(
+                f"Reusable actor pool with key {reuse_key!r} is already in use."
+            )
+
+        pool = record.pool
+        if not pool.is_idle():
+            raise ValueError(
+                f"Reusable actor pool with key {reuse_key!r} is not idle and "
+                "can't be reused."
+            )
+        pool.reconfigure(
+            create_actor_fn=create_actor_fn,
+            config=config,
+            map_worker_cls_name=map_worker_cls_name,
+        )
+        record.active = True
+        return pool
+
+
+def _release_reusable_actor_pool(reuse_key: str, pool: "_ActorPool") -> bool:
+    with _reusable_actor_pools_lock:
+        record = _reusable_actor_pools.get(reuse_key)
+        if record is None or record.pool is not pool:
+            return False
+        record.active = False
+        return True
+
+
+def _shutdown_reusable_actor_pool(reuse_key: str, force: bool = False) -> bool:
+    """Shutdown and forget a reusable actor pool.
+
+    This is intentionally internal for now. The first public surface is
+    ``ActorPoolStrategy(reuse_key=...)``; explicit lifecycle APIs can be added
+    once the reuse semantics settle.
+    """
+    with _reusable_actor_pools_lock:
+        record = _reusable_actor_pools.pop(reuse_key, None)
+    if record is None:
+        return False
+    record.pool.shutdown(force=force)
+    return True
 
 
 class ActorPoolMapOperator(MapOperator):
@@ -184,6 +262,7 @@ class ActorPoolMapOperator(MapOperator):
         # class per operator with a unique name.
         self._map_worker_cls = type(map_worker_cls_name, (_MapWorker,), {})
 
+        self._actor_pool_reuse_key = compute_strategy.reuse_key
         self._actor_pool = self._create_actor_pool(compute_strategy)
         # A queue of bundles awaiting dispatch to actors.
         self._bundle_queue = create_bundle_queue()
@@ -209,6 +288,13 @@ class ActorPoolMapOperator(MapOperator):
         self, compute_strategy: ActorPoolStrategy
     ) -> "AutoscalingActorPool":
         config = self._create_actor_pool_config(compute_strategy)
+        if compute_strategy.reuse_key is not None:
+            return _get_or_create_reusable_actor_pool(
+                compute_strategy.reuse_key,
+                create_actor_fn=self._start_actor,
+                config=config,
+                map_worker_cls_name=self._map_worker_cls_name,
+            )
         return _ActorPool(
             create_actor_fn=self._start_actor,
             config=config,
@@ -270,11 +356,16 @@ class ActorPoolMapOperator(MapOperator):
         super().start(options)
 
         self._actor_cls = ray.remote(**self._ray_remote_args)(self._map_worker_cls)
-        self._actor_pool.scale(
-            ActorPoolScalingRequest(
-                delta=self._actor_pool.initial_size(), reason="scaling to initial size"
-            )
+        num_actors_to_start = max(
+            0,
+            self._actor_pool.initial_size() - self._actor_pool.current_size(),
         )
+        if num_actors_to_start > 0:
+            self._actor_pool.scale(
+                ActorPoolScalingRequest(
+                    delta=num_actors_to_start, reason="scaling to initial size"
+                )
+            )
 
         # If `wait_for_min_actors_s` is specified and is positive, then
         # Actor Pool will block until min number of actors is provisioned.
@@ -494,7 +585,23 @@ class ActorPoolMapOperator(MapOperator):
             )
 
     def _do_shutdown(self, force: bool = False):
-        self._actor_pool.shutdown(force=force)
+        if (
+            self._actor_pool_reuse_key is not None
+            and not force
+            and self._actor_pool.is_idle()
+        ):
+            released = _release_reusable_actor_pool(
+                self._actor_pool_reuse_key, self._actor_pool
+            )
+            if not released:
+                self._actor_pool.shutdown(force=force)
+        else:
+            if self._actor_pool_reuse_key is not None:
+                with _reusable_actor_pools_lock:
+                    record = _reusable_actor_pools.get(self._actor_pool_reuse_key)
+                    if record is not None and record.pool is self._actor_pool:
+                        _reusable_actor_pools.pop(self._actor_pool_reuse_key, None)
+            self._actor_pool.shutdown(force=force)
         # NOTE: It's critical for Actor Pool to release actors before calling into
         #       the base method that will attempt to cancel and join pending.
         super()._do_shutdown(force)
@@ -803,6 +910,44 @@ class _ActorPool(AutoscalingActorPool):
     @property
     def map_worker_cls_name(self) -> str:
         return self._map_worker_cls_name
+
+    def is_idle(self) -> bool:
+        return (
+            self.num_pending_actors() == 0
+            and self.num_restarting_actors() == 0
+            and self.num_tasks_in_flight() == 0
+        )
+
+    def reconfigure(
+        self,
+        create_actor_fn: Callable[
+            [Dict[str, str], LogicalActorId],
+            Tuple[ActorHandle, ObjectRef[Any], ExecutionResources],
+        ],
+        config: AutoscalingActorConfig,
+        map_worker_cls_name: str,
+    ) -> None:
+        if self.current_size() > 0:
+            if self._map_worker_cls_name != map_worker_cls_name:
+                raise ValueError(
+                    "Reusable actor pool can't be reused for a different map "
+                    f"worker class: {self._map_worker_cls_name!r} != "
+                    f"{map_worker_cls_name!r}."
+                )
+            if self._config.per_actor_resource_usage != config.per_actor_resource_usage:
+                raise ValueError(
+                    "Reusable actor pool can't be reused with different actor "
+                    "resource requirements."
+                )
+            if self._config.max_actor_concurrency != config.max_actor_concurrency:
+                raise ValueError(
+                    "Reusable actor pool can't be reused with different actor "
+                    "max_concurrency."
+                )
+
+        self._create_actor_fn = create_actor_fn
+        self._config = config
+        self._map_worker_cls_name = map_worker_cls_name
 
     # === Overriding methods of AutoscalingActorPool ===
 

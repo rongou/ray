@@ -132,6 +132,14 @@ class AutoscalingActorPool(ABC):
         """Returns `True` iff the actor pool has an available actor that can run a task."""
         return self.select_actors() is not None
 
+    def is_idle(self) -> bool:
+        """Whether the actor pool has no pending, restarting, or in-flight work."""
+        return (
+            self.num_pending_actors() == 0
+            and self.num_restarting_actors() == 0
+            and self.num_tasks_in_flight() == 0
+        )
+
     @abstractmethod
     def scale(self, req: ActorPoolScalingRequest):
         """Applies autoscaling action"""

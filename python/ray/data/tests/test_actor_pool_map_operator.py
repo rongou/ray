@@ -10,6 +10,7 @@ from dataclasses import replace
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from freezegun import freeze_time
@@ -39,6 +40,7 @@ from ray.data._internal.execution.interfaces.task_context import TaskContext
 from ray.data._internal.execution.operators.actor_pool_map_operator import (
     _ActorPool,
     _MapWorker,
+    _shutdown_reusable_actor_pool,
 )
 from ray.data._internal.execution.operators.input_data_buffer import InputDataBuffer
 from ray.data._internal.execution.operators.map_operator import MapOperator
@@ -1667,6 +1669,65 @@ def test_map_worker_repr_handles_uninitialized_src_fn_name():
     # Also verify that when src_fn_name IS set, __repr__ returns it correctly
     worker.src_fn_name = "TestFunction"
     assert repr(worker) == "MapWorker(TestFunction)"
+
+
+def test_actor_pool_strategy_reuse_key_reuses_idle_actor_pool(shutdown_only):
+    ray.init(num_cpus=2)
+
+    @ray.remote
+    class InitCounter:
+        def __init__(self):
+            self.count = 0
+
+        def increment(self):
+            self.count += 1
+            return self.count
+
+        def get(self):
+            return self.count
+
+    counter = InitCounter.remote()
+    reuse_key = "test_actor_pool_strategy_reuse_key_reuses_idle_actor_pool"
+
+    class StatefulMapper:
+        def __init__(self):
+            self.init_count = ray.get(counter.increment.remote())
+
+        def __call__(self, batch):
+            batch = dict(batch)
+            batch["init_count"] = np.full(len(batch["id"]), self.init_count)
+            return batch
+
+    compute = ray.data.ActorPoolStrategy(size=1, reuse_key=reuse_key)
+
+    try:
+        result = (
+            ray.data.range(4, override_num_blocks=4)
+            .map_batches(
+                StatefulMapper,
+                batch_size=1,
+                batch_format="numpy",
+                compute=compute,
+            )
+            .take_all()
+        )
+        assert ray.get(counter.get.remote()) == 1
+        assert {row["init_count"] for row in result} == {1}
+
+        result = (
+            ray.data.range(4, override_num_blocks=4)
+            .map_batches(
+                StatefulMapper,
+                batch_size=1,
+                batch_format="numpy",
+                compute=compute,
+            )
+            .take_all()
+        )
+        assert ray.get(counter.get.remote()) == 1
+        assert {row["init_count"] for row in result} == {1}
+    finally:
+        _shutdown_reusable_actor_pool(reuse_key, force=True)
 
 
 def test_merge_ray_remote_args_inject_context_label_selector(restore_data_context):
